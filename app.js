@@ -118,14 +118,22 @@
       if (learning.length) return [{ kind: "learn", id: learning[0].id, one: true }];
       return [];
     }
-    const tasks = due.slice(0, reviewsLeft()).map(it => ({ kind: "review", id: it.id }));
+    // Reviews come in a shuffled order, so one passage can't quietly cue the next, with up to two quick
+    // "Where is it found?" questions about other verses mixed in.
+    const tasks = shuffle(due.slice(0, reviewsLeft()).map(it => ({ kind: "review", id: it.id })));
+    if (tasks.length) whereTasks(tasks.map(t => t.id), 2).forEach(w => tasks.splice(Math.floor(Math.random() * (tasks.length + 1)), 0, w));
     if (learning.length) tasks.push({ kind: "learn", id: learning[0].id });
     return tasks;
+  }
+  function whereTasks(skip, n) {
+    const pool = allItems().filter(it => { const p = prog(it.id); return it.text && p && p.stage !== "learning" && refTokens(it) && !skip.includes(it.id); });
+    return shuffle(pool.map(it => ({ kind: "where", id: it.id }))).slice(0, n);
   }
   function minutesFor(tasks) {
     let sec = 0;
     tasks.forEach(t => {
       const it = item(t.id), n = linesOf(it).length;
+      if (t.kind === "where") { sec += 15; return; }
       if (t.kind === "review") sec += n * 12;
       else sec += Math.min(n - (prog(t.id).learned || 0), t.one ? 1 : set().newPhrases) * 45 + 20;
     });
@@ -280,11 +288,13 @@
     let next = "";
     if (tasks.length) {
       const parts = [];
-      const nr = tasks.filter(t => t.kind === "review").length;
+      const nr = tasks.filter(t => t.kind === "review").length, nw = tasks.filter(t => t.kind === "where").length;
       if (nr) parts.push("<b>" + nr + "</b> to review");
+      if (nw) parts.push("<b>" + nw + "</b> quick question" + (nw > 1 ? "s" : ""));
       const lt = tasks.find(t => t.kind === "learn");
       if (lt) { const it = item(lt.id); parts.push("keep learning <b>" + esc(it.title) + "</b>"); }
-      next = '<div class="card card--next"><p class="next-what">' + parts.join(" and ") + '.</p>' +
+      const said = parts.length > 2 ? parts.slice(0, -1).join(", ") + " and " + parts[parts.length - 1] : parts.join(" and ");
+      next = '<div class="card card--next"><p class="next-what">' + said + '.</p>' +
         '<button class="btn btn--primary btn--big" data-act="start">Start · about ' + minutesFor(tasks) + " min</button>" +
         (tasks.length > 1 || tasks.some(t => t.kind === "learn") ? '<button class="btn btn--quiet" data-act="start-one">Just one (1 minute)</button>' : "") +
         '<p class="fine">You can stop any time. Everything you do is saved.</p></div>';
@@ -408,6 +418,7 @@
       pill(it) + ladder + primary +
       (extra ? '<div class="btns">' + extra + "</div>" : "") +
       (it.about ? '<div class="card card--soft"><h2 class="h3">What it means</h2><p>' + esc(it.about) + "</p></div>" : "") +
+      (p && p.summary ? '<div class="card card--soft"><h2 class="h3">In your words</h2><p>' + esc(p.summary) + "</p></div>" : "") +
       body +
       '<div class="btns btns--end">' + (editing === id || !Bible.canEdit(it) ? "" : '<button class="btn btn--quiet" data-act="edit" data-id="' + esc(id) + '">Edit the words</button>') +
       (p ? '<button class="btn btn--quiet" data-act="reset-item" data-id="' + esc(id) + '">Start this one over</button>' : "") +
@@ -828,22 +839,28 @@
   };
   function stepOf(range, level, purpose) {
     const L = LEVEL[level];
-    return { range, level, cue: L.cue, how: L.how, kind: level === "read" ? "meet" : "recall", purpose, tries: 0 };
+    // Writing out more than one line is one box for the whole thing: no line breaks or line-by-line checks to lean on.
+    return { range, level, cue: L.cue, how: L.how, kind: level === "read" ? "meet" : "recall", purpose, tries: 0, whole: level === "type" && range[1] > range[0] };
   }
   let S = null;
   function planSteps(t) {
     const it = item(t.id), N = linesOf(it).length, p = prog(t.id) || {};
     const R = (a, b, level, purpose) => stepOf([a, b], level, purpose);
+    if (t.kind === "where") return [R(0, 0, "type", "where")]; // see the words, type the reference
     if (t.kind === "review") {
       // Until a passage is memorized, reviews ask for first letters. The review that could make it
       // memorized, and every review after that, asks for the whole thing written out.
-      const steps = [], test = p.stage === "memorized" || (p.good || 0) >= 2;
-      if (p.refresh) steps.push(R(0, N - 1, "order", "warmup"));
-      steps.push(R(0, N - 1, test ? "type" : "letters", test && p.stage !== "memorized" ? "test" : "review"));
+      // Every other review turns it around: the reference is the prompt and you recall the words.
+      const steps = [], test = p.stage === "memorized" || (p.good || 0) >= 2, final = test && p.stage !== "memorized";
+      const fromRef = !!refTokens(it) && N > 1 && !final && (p.reps || 0) % 2 === 1, first = fromRef ? 1 : 0;
+      if (p.refresh) steps.push(R(first, N - 1, "order", "warmup"));
+      else (p.trouble || []).filter(k => k >= first && k < N).slice(0, 3).forEach(k => steps.push(R(k, k, "order", "trouble"), R(k, k, "letters", "trouble")));
+      steps.push(Object.assign(R(first, N - 1, test ? "type" : "letters", final ? "test" : "review"), { fromRef }));
       return steps;
     }
     const steps = [];
     const start = Math.min(p.learned || 0, N), end = Math.min(N, start + (t.one ? 1 : set().newPhrases));
+    if (start === 0 && !p.meaningSeen) steps.push(Object.assign(R(0, N - 1, "read", "meaning"), { kind: "meaning" }));
     if (start > 0 && start < N) steps.push(R(Math.max(0, start - 4), start - 1, "letters", "warmup"));
     for (let k = start; k < end; k++) {
       ["read", "gaps", "order", "letters"].forEach(level => steps.push(R(k, k, level, "new")));
@@ -881,6 +898,7 @@
     S.lines = [];
     for (let k = st.range[0]; k <= st.range[1]; k++) S.lines.push(newLine(ph[k], k));
     S.li = 0; S.hintLevel = 0;
+    if (st.purpose === "review" || st.purpose === "test") S.hints = 0; // only hints in the graded recall count
     prepLine();
   }
   function newLine(tokens, k) {
@@ -907,10 +925,14 @@
     new: "", warmup: "Warm up with what you know.", link: "Now this line and the one before it.", whole: "The whole thing.",
     final: "The whole thing, from memory. This shows it's really in there.", review: "The whole thing, from memory.",
     test: "The whole thing, from memory. Every word today and it's memorized.",
+    trouble: "A line that slipped last time.", fromRef: "From the reference: the whole thing, from memory.",
   };
   function purposeOf(st) {
+    if (st.kind === "meaning") return "Read the whole thing first. Knowing what it means makes it easier to remember.";
+    if (st.purpose === "where") return "Type the book, chapter and verse.";
     const refFirst = st.purpose === "new" && st.range[0] === 0 && linesOf(curItem())[0][0].ref;
-    return ((refFirst ? "First, where it's found. " : PURPOSE[st.purpose] ? PURPOSE[st.purpose] + " " : "") + LEVEL[st.level].tell).trim();
+    const tell = st.whole ? "Type it all in the box." : LEVEL[st.level].tell;
+    return ((refFirst ? "First, where it's found. " : st.fromRef ? PURPOSE.fromRef + " " : PURPOSE[st.purpose] ? PURPOSE[st.purpose] + " " : "") + tell).trim();
   }
   // The reference is part of what's memorized, so when the title is the reference, practice shows another:
   // while learning, just "New verse"; in a review, the opening words, so you know which one to recall.
@@ -932,18 +954,26 @@
     const st = cur(), it = curItem();
     const pct = Math.round(100 * S.doneSteps / Math.max(1, totalSteps()));
     const where = refTokens(it) ? trCite(it).replace(/^ · /, "") : esc(it.ref) + trCite(it);
+    const quiz = st.purpose === "where", meaning = st.kind === "meaning";
+    const title = quiz ? "Where is it found?" : meaning ? it.title : st.fromRef ? it.ref : promptTitle(it, S.tasks[S.ti].kind === "learn");
+    const plain = l => '<p class="pline' + (l[0].ref ? " pline--ref" : "") + '">' + l.map(t => esc(t.t) + (t.glue ? "" : " ")).join("") + "</p>";
+    let lines;
+    if (meaning) lines = linesOf(it).map(plain).join("") + (it.about ? '<div class="card card--soft"><h2 class="h3">What it means</h2><p>' + esc(it.about) + "</p></div>" : "");
+    else if (quiz) lines = phrasesOf(it).map(plain).join("") + lineHTML(S.lines[0], 0);
+    else if (st.whole && !line().done && !S.hintLevel) lines = '<p class="pline active"><span class="slot slot--active">Type the whole thing' + (S.lines[0].tokens[0].ref ? ", starting with where it's found" : "") + ".</span></p>";
+    else lines = S.lines.map((L, i) => lineHTML(L, i)).join("");
     return '<section class="practice">' +
       '<div class="p-top"><button class="icon-btn" data-act="exit" aria-label="Stop for now">' + ICON.close + "</button>" +
       '<div class="bar" role="progressbar" aria-label="Session progress" aria-valuemin="0" aria-valuemax="100" aria-valuenow="' + pct + '"><span style="width:' + pct + '%"></span></div>' +
       '<span class="p-top-pad"></span></div>' +
-      '<div class="p-head">' + pathHTML(st) + '<p class="eyebrow">' + esc(LEVEL[st.level].name) + (S.tasks.length > 1 ? " · " + (S.ti + 1) + " of " + S.tasks.length : "") +
-      '</p><h1 class="h2">' + esc(promptTitle(it, S.tasks[S.ti].kind === "learn")) + "</h1>" + (where ? '<p class="ref">' + where + "</p>" : "") + '<p class="howto">' + esc(purposeOf(st)) + "</p></div>" +
-      '<div class="p-lines reading">' + S.lines.map((L, i) => lineHTML(L, i)).join("") + "</div>" +
+      '<div class="p-head">' + (quiz ? "" : pathHTML(st)) + '<p class="eyebrow">' + esc(quiz ? "Quick question" : meaning ? "Before you start" : LEVEL[st.level].name) + (S.tasks.length > 1 ? " · " + (S.ti + 1) + " of " + S.tasks.length : "") +
+      '</p><h1 class="h2">' + esc(title) + "</h1>" + (where && !meaning ? '<p class="ref">' + where + "</p>" : "") + '<p class="howto">' + esc(purposeOf(st)) + "</p></div>" +
+      '<div class="p-lines reading">' + lines + "</div>" +
       '<div class="p-controls">' + controlsHTML() + "</div>" +
       "</section>";
   }
   function lineHTML(L, i) {
-    const st = cur(), active = i === S.li, cue = st.kind === "meet" ? 0 : Math.max(0, st.cue - (active ? S.hintLevel : 0));
+    const st = cur(), active = i === S.li || st.whole, cue = st.kind === "meet" ? 0 : Math.max(0, st.cue - (active ? S.hintLevel : 0));
     const isRef = !!L.tokens[0].ref;
     const cls = "pline" + (isRef ? " pline--ref" : "") + (active ? " active" : "") + (L.done ? " done" : "") + (i > S.li ? " todo" : "");
     let words = "";
@@ -978,8 +1008,22 @@
   const bare = t => t.slice(W.leading(t).length, t.length - W.trailing(t).length) || t;
   function controlsHTML() {
     const st = cur(), L = line(), m = st.how;
+    if (st.kind === "meaning") {
+      return '<label class="field"><span>In your own words, what is it saying? One sentence is plenty.</span><textarea id="summary" rows="2" autocapitalize="sentences"></textarea></label>' +
+        '<div class="btns btns--center"><button class="btn" data-act="meaning-done">Skip</button><button class="btn btn--primary btn--big" data-act="meaning-done" data-save="1">Start learning</button></div>';
+    }
     if (st.kind === "meet") {
       return '<div class="btns btns--center">' + hearBtn("Listen") + '<button class="btn btn--primary btn--big" data-act="said">I read it</button></div>';
+    }
+    if (st.whole) {
+      const all = { tokens: [].concat(...S.lines.map(x => x.tokens)), status: [].concat(...S.lines.map(x => x.status)) };
+      if (L.done && !S.lines.every(x => x.perfect)) {
+        return '<p class="feedback">' + feedbackText(all) + '</p><div class="btns btns--center">' + hearBtn("Hear it") +
+          '<button class="btn" data-act="override">I had it right</button><button class="btn btn--primary btn--big" data-act="next-line">Next</button></div>';
+      }
+      if (L.done) return '<p class="feedback feedback--good">Every word.</p>';
+      return '<label class="field"><span class="sr-only">Type the whole thing</span><textarea id="typed" rows="6" autocomplete="off" autocorrect="off" autocapitalize="sentences" spellcheck="false" placeholder="Type it all here"></textarea></label>' +
+        '<div class="btns btns--center"><button class="btn" data-act="hint">Hint</button><button class="btn btn--primary btn--big" data-act="whole-check">Check</button></div>';
     }
     if (L.done && !L.perfect) {
       return '<p class="feedback">' + feedbackText(L) + '</p><div class="btns btns--center">' + hearBtn("Hear it") +
@@ -1010,7 +1054,7 @@
     const a = $(".pline.active");
     if (a && a.scrollIntoView) a.scrollIntoView({ block: "center", behavior: set().calm ? "auto" : "smooth" });
     const li = $("#letters"); if (li) li.focus({ preventScroll: true });
-    const ty = $("#typed"); if (ty) ty.focus({ preventScroll: true });
+    const ty = $("#typed"); if (ty) { if (S.draft) { ty.value = S.draft; S.draft = ""; } ty.focus({ preventScroll: true }); }
     if (cur().kind === "meet" && set().autoRead && !S.readThis && canHear(curItem())) { S.readThis = true; hearLine(); }
   }
 
@@ -1035,13 +1079,13 @@
   }
   function finishStep() {
     const st = cur(), t = S.tasks[S.ti], p = prog(t.id) || ensureProg(t.id);
-    const acc = st.kind === "meet" ? 1 : stepAccuracy();
+    const acc = st.kind === "recall" ? stepAccuracy() : 1;
     S.doneSteps++; S.readThis = false;
     p.touched = Date.now();
     logDay("s");
     const pass = acc >= 0.9;
     if (t.kind === "learn") {
-      if (!pass && st.kind !== "meet" && st.tries < 2) {
+      if (!pass && st.kind === "recall" && st.tries < 2) {
         const back = PATH[Math.max(0, PATH.indexOf(st.level) - 1)]; // one step easier, then try again
         const help = Object.assign(stepOf(st.range, back, st.purpose), { tries: 9 });
         S.steps.splice(S.si + 1, 0, help, Object.assign({}, st, { tries: st.tries + 1 }));
@@ -1050,12 +1094,22 @@
       if (pass && (st.level === "letters" || st.level === "type") && st.range[0] === st.range[1]) p.learned = Math.max(p.learned || 0, st.range[1] + 1);
       if (st.purpose === "final" && pass && p.stage === "learning") {
         p.learned = linesOf(curItem()).length;
+        p.trouble = missedLines();
         M.review(p, Math.max(2, M.grade(acc, S.hints)), set().retention);
         S.done.push({ id: t.id, kind: "learned" });
       }
       save();
       if (st.purpose === "final" && !pass && st.tries >= 2) S.done.push({ id: t.id, kind: "almost" });
+    } else if (st.purpose === "where") {
+      const right = S.lines[0].status.every(x => x === "ok" || x === "close");
+      if (!right) p.trouble = [0].concat((p.trouble || []).filter(k => k !== 0)); // practice the reference next review
+      S.done.push({ id: t.id, kind: "where", right });
+      save();
+    } else if (st.purpose === "trouble" || st.purpose === "warmup") {
+      save();
     } else if (st.purpose === "review" || st.purpose === "test") {
+      // lines missed now are practiced first next time (a reference not asked for this time stays on the list)
+      p.trouble = missedLines().concat(st.fromRef && (p.trouble || []).includes(0) ? [0] : []);
       const g = M.grade(acc, S.hints);
       S.grade = { id: t.id, g, acc, words: S.lines.reduce((n, L) => n + L.tokens.length, 0), missed: [] };
       S.lines.forEach(L => L.tokens.forEach((tok, i) => { if (L.status[i] !== "ok" && L.status[i] !== "close") S.grade.missed.push(tok.t.replace(/[^A-Za-z0-9’'-]/g, "")); }));
@@ -1065,6 +1119,7 @@
     }
     advanceStep();
   }
+  function missedLines() { return S.lines.filter(L => L.status.some(x => x !== "ok" && x !== "close")).map(L => L.k); }
   function advanceStep() {
     S.si++;
     if (S.si >= S.steps.length) {
@@ -1102,7 +1157,8 @@
     const rows = S.done.map(d => {
       const it = item(d.id); if (!it) return "";
       const p = prog(d.id);
-      const what = d.kind === "learned" ? "Learned. First review " + rel(p.due) + "." :
+      const what = d.kind === "where" ? (d.right ? "Where it's found: right." : "Where it's found: " + it.ref + ". It comes first next review.") :
+        d.kind === "learned" ? "Learned. First review " + rel(p.due) + "." :
         d.kind === "almost" ? "Almost there. We'll finish it next time." :
         d.kind === "progress" ? "Learned " + Math.min(p.learned || 0, linesOf(it).length) + " of " + linesOf(it).length + " lines so far." :
         d.memorizedNow ? "Memorized." : "Next practice " + rel(p.due) + ".";
@@ -1118,6 +1174,7 @@
   function hearLine() {
     const L = line();
     if (!canHear(curItem())) return;
+    if (cur().whole) { speak(S.lines.map(x => x.tokens.map(t => t.t).join(" ")).join(" ")); return; }
     const els = document.querySelectorAll('.pline.active .w');
     speak(L.tokens.map(t => t.t).join(" "), ci => {
       const wi = wordAt(L.tokens, ci);
@@ -1240,13 +1297,34 @@
     hint: () => {
       const L = line(); S.hints++;
       if (cur().how === "tiles" || cur().how === "letters") { placeMissed(L); skipGiven(L); if (L.pos >= L.tokens.length) finishLine(false); else rerender(); return; }
+      const ty = $("#typed"); if (ty) S.draft = ty.value; // keep what's typed so far
       if (cur().cue - S.hintLevel > 1) S.hintLevel++;
       else { S.hintLevel = cur().cue; }
       rerender();
     },
     tile: el => tapTile(+el.dataset.t),
     "type-check": () => { const L = line(), v = $("#typed").value; if (!v.trim()) return; markFromAlign(L, v); finishLine(L.status.every(s => s === "ok")); },
-    override: () => { const L = line(); L.status = L.status.map(() => "ok"); L.perfect = true; nextLine(); },
+    override: () => { (cur().whole ? S.lines : [line()]).forEach(L => { L.status = L.status.map(() => "ok"); L.perfect = true; }); nextLine(); },
+    "whole-check": () => {
+      const v = $("#typed").value, st = cur(); if (!v.trim()) return;
+      const r = W.align([].concat(...S.lines.map(L => L.tokens.map(t => t.k))), W.keysOf(v), { forgiving: set().forgiving });
+      let n = 0;
+      S.lines.forEach(L => {
+        L.saidAt = []; L.status = L.tokens.map((t, i) => { L.saidAt[i] = r.said[n]; return r.status[n++]; });
+        L.done = L.revealed = true; L.perfect = L.status.every(x => x === "ok");
+      });
+      S.li = S.lines.length - 1;
+      const perfect = S.lines.every(L => L.perfect), all = [].concat(...S.lines.map(L => L.status));
+      announce(perfect ? "Every word." : all.filter(x => x !== "ok" && x !== "close").length + " of " + all.length + " words to look at.");
+      rerender();
+      if (perfect) setTimeout(() => { if (S && cur() === st) nextLine(); }, set().calm ? 900 : 650);
+    },
+    "meaning-done": el => {
+      const p = prog(S.tasks[S.ti].id), v = el.dataset.save && $("#summary") ? $("#summary").value.trim() : "";
+      if (v) p.summary = v;
+      p.meaningSeen = true;
+      finishStep();
+    },
     "next-line": () => nextLine(),
     grade: el => applyGrade(+el.dataset.g),
     lmark: el => { const i = +el.dataset.w; listenerMarks[i] = !listenerMarks[i]; el.classList.toggle("w--marked", listenerMarks[i]); el.setAttribute("aria-pressed", listenerMarks[i]); },
@@ -1442,7 +1520,7 @@
       Object.assign(pick, r, { a: r.a, b: r.b });
       if (r.a) getPicked(); else route();
     }
-    if (e.key === "Enter" && e.target.id === "typed" && !e.shiftKey) { e.preventDefault(); ACTIONS["type-check"](); }
+    if (e.key === "Enter" && e.target.id === "typed" && !e.shiftKey && S && !cur().whole) { e.preventDefault(); ACTIONS["type-check"](); }
   });
   window.addEventListener("hashchange", route);
   window.addEventListener("online", refreshLicensed);
