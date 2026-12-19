@@ -74,7 +74,7 @@
   function wordCount(it) { return phrasesOf(it).reduce((n, p) => n + p.length, 0); }
   function prog(id) { return state.progress[id]; }
   function ensureProg(id) {
-    if (!state.progress[id]) state.progress[id] = { stage: "learning", learned: 0, started: M.today() };
+    if (!state.progress[id]) state.progress[id] = { stage: "learning", learned: 0, started: M.today(), ref: true };
     return state.progress[id];
   }
   function status(it) {
@@ -135,7 +135,7 @@
       const it = item(t.id), n = linesOf(it).length;
       if (t.kind === "where") { sec += 15; return; }
       if (t.kind === "review") sec += n * 12;
-      else sec += Math.min(n - (prog(t.id).learned || 0), t.one ? 1 : set().newPhrases) * 45 + 20;
+      else sec += Math.max(1, Math.min(n - (prog(t.id).learned || 0), t.one ? 1 : set().newPhrases)) * 45 + 20;
     });
     return Math.max(1, Math.round(sec / 60));
   }
@@ -259,6 +259,7 @@
     stopSpeaking();
     const [name, arg] = location.hash.replace(/^#/, "").split("/").map(decodeURIComponent);
     if (name !== "practice" && S) endSession();
+    reloadIfSafe();
     if (!state.welcomed && isSignedIn()) state.welcomed = true;
     if (name === "welcome" && isSignedIn() && welcomeStep === 0) { location.replace("#today"); return; }
     if (!state.welcomed && name !== "welcome") { location.replace("#welcome"); return; }
@@ -396,6 +397,12 @@
   // ---------- one item ----------
   let editing = null;
   let archiveOpen = false; // the Memorized list on Today stays as you left it
+  let newer = ""; // a newer release found online (see checkForUpdate)
+  function reloadIfSafe() { // only on Today or Welcome, never mid-practice or mid-typing, and once per release
+    if (!newer || S || !/^#?(today|welcome)?$/.test(location.hash)) return;
+    try { if (sessionStorage.getItem("byheart-reloaded") === newer) return; sessionStorage.setItem("byheart-reloaded", newer); } catch (e) { /* reload anyway */ }
+    location.reload();
+  }
   function linesHTML(it, cls) {
     return '<div class="reading ' + (cls || "") + '">' + phrasesOf(it).map((p, li) => '<p class="line" data-line="' + li + '">' +
       p.map((t, wi) => '<span class="w" data-w="' + wi + '">' + esc(t.t) + "</span>").join(" ") + "</p>").join("") + "</div>";
@@ -857,19 +864,24 @@
     const it = item(t.id), N = linesOf(it).length, p = prog(t.id) || {};
     const R = (a, b, level, purpose) => stepOf([a, b], level, purpose);
     if (t.kind === "where") return [R(0, 0, "type", "where")]; // see the words, type the reference
+    // Passages started before the reference became part of practice (Dec 2026, no p.ref) learn it once,
+    // ungraded, before anything else; their p.learned counted text lines, so it moves up by one after.
+    const needsRef = !!refTokens(it) && !p.ref && ((p.learned || 0) > 0 || (!!p.stage && p.stage !== "learning"));
+    if (!needsRef && t.kind === "learn" && prog(t.id)) p.ref = true; // nothing learned yet: the reference comes first anyway
+    const intro = needsRef ? ["read", "gaps", "order", "letters"].map(level => R(0, 0, level, "refintro")) : [];
     if (t.kind === "review") {
       // Until a passage is memorized, reviews ask for first letters. The review that could make it
       // memorized, and every review after that, asks for the whole thing written out.
       // Every other review turns it around: the reference is the prompt and you recall the words.
-      const steps = [], test = p.stage === "memorized" || (p.good || 0) >= 2, final = test && p.stage !== "memorized";
+      const steps = intro.slice(), test = p.stage === "memorized" || (p.good || 0) >= 2, final = test && p.stage !== "memorized";
       const fromRef = !!refTokens(it) && N > 1 && !final && (p.reps || 0) % 2 === 1, first = fromRef ? 1 : 0;
       if (p.refresh) steps.push(R(first, N - 1, "order", "warmup"));
       else (p.trouble || []).filter(k => k >= first && k < N).slice(0, 3).forEach(k => steps.push(R(k, k, "order", "trouble"), R(k, k, "letters", "trouble")));
       steps.push(Object.assign(R(first, N - 1, test ? "type" : "letters", final ? "test" : "review"), { fromRef }));
       return steps;
     }
-    const steps = [];
-    const start = Math.min(p.learned || 0, N), end = Math.min(N, start + (t.one ? 1 : set().newPhrases));
+    const steps = intro.slice();
+    const start = Math.min((p.learned || 0) + (needsRef ? 1 : 0), N), end = Math.min(N, start + (t.one ? 1 : set().newPhrases));
     if (start === 0 && !p.meaningSeen) steps.push(Object.assign(R(0, N - 1, "read", "meaning"), { kind: "meaning" }));
     if (start > 0 && start < N) steps.push(R(Math.max(0, start - 4), start - 1, "letters", "warmup"));
     for (let k = start; k < end; k++) {
@@ -891,7 +903,7 @@
     nextTask();
     go("#practice");
   }
-  function endSession() { stopSpeaking(); S = null; if (newer) setTimeout(() => location.reload(), 50); if (waitingState) { const w = waitingState; waitingState = null; replaceState(w); } }
+  function endSession() { stopSpeaking(); S = null; if (waitingState) { const w = waitingState; waitingState = null; replaceState(w); } }
   function totalSteps() { return S.plans.reduce((n, p) => n + p.length, 0); }
   function nextTask() {
     S.ti++;
@@ -908,7 +920,7 @@
     S.lines = [];
     for (let k = st.range[0]; k <= st.range[1]; k++) S.lines.push(newLine(ph[k], k));
     S.li = 0; S.hintLevel = 0;
-    if (st.purpose === "review" || st.purpose === "test") S.hints = 0; // only hints in the graded recall count
+    if (st.purpose === "review" || st.purpose === "test" || st.purpose === "final") S.hints = 0; // only hints in the graded recall count
     prepLine();
   }
   function newLine(tokens, k) {
@@ -935,7 +947,7 @@
     new: "", warmup: "Warm up with what you know.", link: "Now this line and the one before it.", whole: "The whole thing.",
     final: "The whole thing, from memory. This shows it's really in there.", review: "The whole thing, from memory.",
     test: "The whole thing, from memory. Every word today and it's memorized.",
-    trouble: "A line that slipped last time.", fromRef: "From the reference: the whole thing, from memory.",
+    trouble: "A line that slipped last time.", refintro: "New: where it's found is now part of what you learn.", fromRef: "From the reference: the whole thing, from memory.",
   };
   function purposeOf(st) {
     if (st.kind === "meaning") return "Read the whole thing first. Knowing what it means makes it easier to remember.";
@@ -985,7 +997,7 @@
   function lineHTML(L, i) {
     const st = cur(), active = i === S.li || st.whole, cue = st.kind === "meet" ? 0 : Math.max(0, st.cue - (active ? S.hintLevel : 0));
     const isRef = !!L.tokens[0].ref;
-    const cls = "pline" + (isRef ? " pline--ref" : "") + (active ? " active" : "") + (L.done ? " done" : "") + (i > S.li ? " todo" : "");
+    const cls = "pline" + (isRef ? " pline--ref" : "") + (active ? " active" : "") + (L.done ? " done" : "") + (i > S.li && !st.whole ? " todo" : "");
     let words = "";
     L.tokens.forEach((t, wi) => {
       const s = L.status[wi], gap = t.glue ? "" : " ";
@@ -996,7 +1008,7 @@
       } else if (active && wi === L.pos && L.dpos) { // part of a number typed so far
         words += '<span class="w">' + esc(t.t.replace(/\D/g, "").slice(0, L.dpos)) + "</span>" + gap;
       } else {
-        words += cueHTML(t, wi, i > S.li && st.cue >= 3 ? 3 : cue) + gap;
+        words += cueHTML(t, wi, i > S.li && st.cue >= 3 && !st.whole ? 3 : cue) + gap;
       }
     });
     if (st.cue >= 3 && !active && i > S.li) words = '<span class="slot" aria-hidden="true"></span>';
@@ -1011,7 +1023,8 @@
     if (cue <= 0) return '<span class="w">' + esc(t.t) + "</span>";
     if (cue === 1 && !W.hiddenAt(1, wi, S.si)) return '<span class="w">' + esc(t.t) + "</span>";
     if (cue === 1) return blank;
-    if (cue === 2) return '<span class="w w--fl">' + esc(W.leading(t.t) + W.firstLetter(t.t)) + "</span>" + esc(W.trailing(t.t));
+    const digits = /^\d/.test(t.t) ? t.t.replace(/\D/g, "") : ""; // a number's first digit, then a blank for each other one
+    if (cue === 2) return '<span class="w w--fl">' + esc(W.leading(t.t) + (digits ? digits[0] + "_".repeat(digits.length - 1) : W.firstLetter(t.t))) + "</span>" + esc(W.trailing(t.t));
     if (cur().how === "tiles") return blank; // putting words in order: each word's space shows
     return '<span class="w w--gap" aria-hidden="true"></span>';
   }
@@ -1090,6 +1103,7 @@
   function finishStep() {
     const st = cur(), t = S.tasks[S.ti], p = prog(t.id) || ensureProg(t.id);
     const acc = st.kind === "recall" ? stepAccuracy() : 1;
+    if (st.purpose === "refintro" && st.level === "letters" && !p.ref) { p.ref = true; if (t.kind === "learn") p.learned = (p.learned || 0) + 1; }
     S.doneSteps++; S.readThis = false;
     p.touched = Date.now();
     logDay("s");
@@ -1115,7 +1129,7 @@
       if (!right) p.trouble = [0].concat((p.trouble || []).filter(k => k !== 0)); // practice the reference next review
       S.done.push({ id: t.id, kind: "where", right });
       save();
-    } else if (st.purpose === "trouble" || st.purpose === "warmup") {
+    } else if (st.purpose === "trouble" || st.purpose === "warmup" || st.purpose === "refintro") {
       save();
     } else if (st.purpose === "review" || st.purpose === "test") {
       // lines missed now are practiced first next time (a reference not asked for this time stays on the list)
@@ -1574,13 +1588,12 @@
     window.addEventListener("load", () => navigator.serviceWorker.register("sw.js", { updateViaCache: "none" }).catch(() => {}));
   }
   // A Home Screen app can stay open in the background for days, so look for a new release on start and
-  // whenever it comes back to the front, and reload into it (never in the middle of practice).
-  let newer = false;
+  // whenever it comes back to the front, and reload into it when that's safe (reloadIfSafe).
   function checkForUpdate() {
     if (local || !navigator.onLine || VERSION === "dev") return;
     fetch("index.html?check=" + Date.now(), { cache: "no-store" }).then(r => r.text()).then(html => {
       const m = html.match(/data-version="(\d{12})"/);
-      if (m && m[1] > VERSION) { newer = true; if (!S) location.reload(); }
+      if (m && m[1] > VERSION) { newer = m[1]; reloadIfSafe(); }
     }).catch(() => {});
   }
   setTimeout(checkForUpdate, 3000);
