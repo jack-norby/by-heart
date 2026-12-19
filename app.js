@@ -323,8 +323,13 @@
     inProgress.forEach(it => { counts[prog(it.id).stage]++; });
     const stats = set().calm || !inProgress.length ? "" :
       '<div class="stats"><span><b>' + counts.memorized + '</b> memorized</span><span><b>' + counts.practicing + '</b> practicing</span><span><b>' + counts.learning + "</b> learning</span></div>";
-    const list = inProgress.length ? '<h2 class="h2">Yours</h2><ul class="rows">' + inProgress.slice(0, 8).map(rowHTML).join("") + "</ul>" +
-      (inProgress.length > 8 ? '<a class="more" href="#progress">See all</a>' : "") : "";
+    // Memorized ones fold away under their own heading (they still come back for reviews when due).
+    const isDone = it => prog(it.id).stage === "memorized" && !prog(it.id).refresh;
+    const active = inProgress.filter(it => !isDone(it)), done = inProgress.filter(isDone);
+    const list = (active.length ? '<h2 class="h2">Practicing</h2><ul class="rows">' + active.slice(0, 8).map(rowHTML).join("") + "</ul>" +
+      (active.length > 8 ? '<a class="more" href="#progress">See all</a>' : "") : "") +
+      (done.length ? '<details class="archive"' + (archiveOpen ? " open" : "") + '><summary class="h2">Memorized <span class="count">' + done.length + "</span></summary>" +
+        '<ul class="rows">' + done.map(rowHTML).join("") + "</ul></details>" : "");
     const planLine = plan.anchor ? planCard : "", planAsk = plan.anchor ? "" : planCard;
     return '<section class="view"><p class="eyebrow">' + esc(dateStr) + '</p><h1 class="h1">Today</h1>' + planLine + next + install +
       '<div class="card">' + weekHTML() + "</div>" + planAsk + stats + list + "</section>";
@@ -386,6 +391,7 @@
 
   // ---------- one item ----------
   let editing = null;
+  let archiveOpen = false; // the Memorized list on Today stays as you left it
   function linesHTML(it, cls) {
     return '<div class="reading ' + (cls || "") + '">' + phrasesOf(it).map((p, li) => '<p class="line" data-line="' + li + '">' +
       p.map((t, wi) => '<span class="w" data-w="' + wi + '">' + esc(t.t) + "</span>").join(" ") + "</p>").join("") + "</div>";
@@ -1499,6 +1505,7 @@
     }
   });
   document.addEventListener("paste", e => { if (e.target.id === "paste-raw") setTimeout(() => takePasted(e.target.value), 0); });
+  document.addEventListener("toggle", e => { if (e.target.classList && e.target.classList.contains("archive")) archiveOpen = e.target.open; }, true);
   document.addEventListener("change", e => {
     const el = e.target;
     if (el.id === "restore-file" && el.files && el.files[0]) { el.files[0].text().then(restore); return; }

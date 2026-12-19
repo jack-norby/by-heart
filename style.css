@@ -134,6 +134,11 @@ body.in-practice .scroller { padding-top: env(safe-area-inset-top); }
 .row-title { font-weight: 650; }
 .row-sub { color: var(--muted); font-size: 14.5px; }
 .more { display: block; text-align: center; padding: 10px; font-weight: 600; }
+.archive > summary { display: flex; align-items: center; gap: 8px; cursor: pointer; list-style: none; min-height: 44px; }
+.archive > summary::-webkit-details-marker { display: none; }
+.archive > summary::after { content: ""; margin-left: auto; width: 9px; height: 9px; border-right: 2.5px solid var(--muted); border-bottom: 2.5px solid var(--muted); transform: rotate(-45deg); transition: transform .2s; }
+.archive[open] > summary::after { transform: rotate(45deg); }
+.archive .count { font: 600 14px/1 var(--ui-font); color: var(--muted); background: var(--soft); border-radius: 99px; padding: 4px 9px; }
 .pill { flex: none; display: inline-flex; align-items: center; gap: 6px; padding: 4px 10px; border-radius: 999px; font-size: 13px; font-weight: 650; background: var(--soft); color: var(--muted); white-space: nowrap; }
 .pill--learning { color: var(--ink); }
 .pill--practicing { color: var(--ink); }
