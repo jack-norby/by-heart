@@ -6,14 +6,13 @@
   const W = window.Words, M = window.Memory;
   const $ = (s, el) => (el || document).querySelector(s);
   const esc = s => String(s == null ? "" : s).replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
-  const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
   const TTS = "speechSynthesis" in window;
 
   // ---------- saved state ----------
   const DEFAULT_SETTINGS = {
     size: 22, ls: 0, ws: 0, lh: 1.6, font: "readable", theme: "auto", calm: false,
     voice: "", rate: 0.85, autoRead: false,
-    method: "say", forgiving: true,
+    forgiving: true,
     newPhrases: 4, reviewsPerDay: 15, retention: 0.9, weekGoal: 4,
     tr: "ESV",
   };
@@ -58,6 +57,20 @@
     if (!phraseCache[k]) phraseCache[k] = W.phrases(it.text);
     return phraseCache[k];
   }
+  // What practice covers: a Scripture passage's reference comes first, as a line of its own, so where
+  // it's found is memorized along with the words. "Psalm 23:1–6" → Psalm, 23:, 1–, 6 (numbers are typed in full).
+  function refTokens(it) {
+    if (!it.custom || !it.ref || !Bible.parseRef(it.ref)) return null;
+    const out = [];
+    it.ref.replace(/(\d+|[A-Za-z]+)([^A-Za-z0-9\s]*)/g, (m, w, p) => { out.push({ t: w + p, k: W.key(w), glue: /[:–-]/.test(p), ref: true }); });
+    return out.length ? out : null;
+  }
+  const lineCache = {};
+  function linesOf(it) {
+    const k = it.id + "|" + it.ref + "|" + it.text;
+    if (!lineCache[k]) { const r = refTokens(it); lineCache[k] = r ? [r].concat(phrasesOf(it)) : phrasesOf(it); }
+    return lineCache[k];
+  }
   function wordCount(it) { return phrasesOf(it).reduce((n, p) => n + p.length, 0); }
   function prog(id) { return state.progress[id]; }
   function ensureProg(id) {
@@ -68,7 +81,7 @@
     const p = prog(it.id);
     if (!p) return { key: "new", label: "New" };
     if (p.stage === "learning" && !it.text) return { key: "learning", label: "Learning" };
-    if (p.stage === "learning") return { key: "learning", label: "Learning · " + Math.min(p.learned || 0, phrasesOf(it).length) + "/" + phrasesOf(it).length };
+    if (p.stage === "learning") return { key: "learning", label: "Learning · " + Math.min(p.learned || 0, linesOf(it).length) + "/" + linesOf(it).length };
     if (p.stage === "practicing") return { key: "practicing", label: "Practicing", good: p.good || 0 };
     return { key: "memorized", label: p.refresh ? "Memorized · needs a refresh" : "Memorized" };
   }
@@ -112,7 +125,7 @@
   function minutesFor(tasks) {
     let sec = 0;
     tasks.forEach(t => {
-      const it = item(t.id), n = phrasesOf(it).length;
+      const it = item(t.id), n = linesOf(it).length;
       if (t.kind === "review") sec += n * 12;
       else sec += Math.min(n - (prog(t.id).learned || 0), t.one ? 1 : set().newPhrases) * 45 + 20;
     });
@@ -689,8 +702,6 @@
   function toggle(key, label, hint) {
     return '<label class="toggle"><input type="checkbox" data-set="' + key + '"' + (set()[key] ? " checked" : "") + '><span class="toggle-ui" aria-hidden="true"></span><span><b>' + label + "</b>" + (hint ? "<small>" + hint + "</small>" : "") + "</span></label>";
   }
-  const METHODS = [["say", "Say it, then check"], ["speak", "Speak (microphone)"], ["tiles", "Tap the words"], ["letters", "Type first letters"], ["type", "Type it out"]];
-  function methods() { return METHODS.filter(m => m[0] !== "speak" || SR); }
   function settings() {
     const s = set();
     return '<section class="view"><h1 class="h1">Settings</h1>' + accountCard() +
@@ -705,9 +716,8 @@
       (TTS ? '<label class="field"><span>Voice</span><select id="voice" data-set="voice"><option value="">Default</option></select></label>' +
         range("rate", "Reading speed", 0.5, 1.2, 0.05) + toggle("autoRead", "Read new lines aloud", "Hear each new line as it appears.") +
         '<button class="btn" data-act="test-voice">' + ICON.speaker + "Try it</button>" : '<p class="fine">This browser can\'t read aloud.</p>') + "</div>" +
-      '<div class="card"><h2 class="h3">Answering</h2>' + select("method", "How you answer", methods()) +
-      toggle("forgiving", "Forgiving checking", "Spelling slips and sound-alike words count as right. Turn off to need exact spelling.") +
-      (SR ? "" : '<p class="fine">Speaking answers needs a browser with speech recognition, like Safari or Chrome.</p>') + "</div>" +
+      '<div class="card"><h2 class="h3">Answering</h2>' +
+      toggle("forgiving", "Forgiving checking", "Spelling slips and sound-alike words count as right. Turn off to need exact spelling.") + "</div>" +
       '<div class="card"><h2 class="h3">Pace</h2>' + range("newPhrases", "New lines per session", 1, 8, 1) +
       range("reviewsPerDay", "Most reviews a day", 3, 40, 1) +
       select("retention", "How often to review", [["0.85", "Less often"], ["0.9", "Balanced"], ["0.95", "More often (stronger memory)"]]) + "</div>" +
@@ -723,7 +733,8 @@
       '<div class="btns"><button class="btn" data-act="restore-code">Restore code</button><label class="btn">Choose file<input type="file" id="restore-file" accept=".json,application/json" hidden></label></div></div>' +
       '<div class="card"><h2 class="h3">How By Heart works</h2><ul class="how">' +
       "<li><b>Recall, don't reread.</b> Pulling words from memory builds memory far better than reading them again.</li>" +
-      "<li><b>Short lines, fading help.</b> You learn a line at a time, with hints that fade: blanks, then first letters, then nothing. Slip up and the help comes back.</li>" +
+      "<li><b>One path, easy to hard.</b> Each line climbs the same steps: read it, fill the gaps, put the words in order, then type the first letters. A passage ends written out from memory, so you know it's really there. Slip up and you step back for more help.</li>" +
+      "<li><b>Where it's found.</b> A verse's book, chapter and verse are part of what you learn.</li>" +
       "<li><b>Spaced reviews.</b> Reviews come back just before you'd forget, further apart each time (the FSRS scheduler).</li>" +
       "<li><b>Three good days.</b> A passage counts as memorized after you recall it on three different days.</li>" +
       "<li><b>Forgiving checks.</b> Spelling isn't memory, so small slips count as right.</li></ul></div>" +
@@ -767,8 +778,7 @@
 
   // ---------- Welcome ----------
   let welcomeStep = 0, helps = {};
-  const HELPS = [["listen", "Hearing it read aloud"], ["speak", "Saying it out loud"], ["tiles", "Tapping words in order"], ["letters", "Typing first letters"],
-    ["big", "Bigger text and more space"], ["calm", "A calm, simple screen"], ["short", "Short sessions"]];
+  const HELPS = [["listen", "Hearing it read aloud"], ["big", "Bigger text and more space"], ["calm", "A calm, simple screen"], ["short", "Short sessions"]];
   function welcome() {
     if (welcomeStep === 0) {
       return '<section class="view view--welcome"><svg class="mark" aria-hidden="true"><use href="#mark"/></svg><h1 class="h1 h1--brand">By Heart</h1>' +
@@ -780,7 +790,7 @@
     }
     if (welcomeStep === 1) {
       return '<section class="view view--welcome"><h1 class="h1">What helps you learn?</h1><p>Pick any that fit. You can change them later in Settings.</p>' +
-        '<div class="choices">' + HELPS.filter(h => h[0] !== "speak" || SR).map(([k, l]) => '<button class="choice' + (helps[k] ? " on" : "") + '" aria-pressed="' + !!helps[k] + '" data-act="help" data-v="' + k + '">' + l + "</button>").join("") + "</div>" +
+        '<div class="choices">' + HELPS.map(([k, l]) => '<button class="choice' + (helps[k] ? " on" : "") + '" aria-pressed="' + !!helps[k] + '" data-act="help" data-v="' + k + '">' + l + "</button>").join("") + "</div>" +
         '<button class="btn btn--primary btn--big" data-act="welcome-next">Next</button></section>';
     }
     const tr = currentTr();
@@ -801,36 +811,47 @@
     if (helps.big) Object.assign(s, { size: 26, ls: 0.04, ws: 0.12, lh: 1.8 });
     if (helps.calm) s.calm = true;
     if (helps.short) Object.assign(s, { newPhrases: 2, reviewsPerDay: 8 });
-    s.method = helps.speak && SR ? "speak" : helps.letters ? "letters" : helps.tiles ? "tiles" : "say";
     applyLook();
   }
 
   // ---------- practice sessions ----------
-  // A session runs tasks (learn or review one passage). Each task is a list of steps; each step covers
-  // a range of lines at a cue level (0 full text, 1 blanks, 2 first letters, 3 from memory).
+  // A session runs tasks (learn or review one passage). Each task is a list of steps; each step covers a
+  // range of lines at one level of the path below, easiest first. There's no choosing how to answer (the
+  // owner's decision, Dec 2026): every passage climbs the same path, so feeling sure gets checked by real recall.
+  const PATH = ["read", "gaps", "order", "letters", "type"];
+  const LEVEL = {
+    read: { name: "Read it", short: "Read", cue: 0, tell: "Read it out loud." },
+    gaps: { name: "Fill the gaps", short: "Gaps", cue: 1, how: "tiles", tell: "Tap the missing words in order." },
+    order: { name: "Put it in order", short: "Order", cue: 3, how: "tiles", tell: "Tap every word in order." },
+    letters: { name: "First letters", short: "Letters", cue: 3, how: "letters", tell: "Type the first letter of each word." },
+    type: { name: "Write it out", short: "Write", cue: 3, how: "type", tell: "Type each line." },
+  };
+  function stepOf(range, level, purpose) {
+    const L = LEVEL[level];
+    return { range, level, cue: L.cue, how: L.how, kind: level === "read" ? "meet" : "recall", purpose, tries: 0 };
+  }
   let S = null;
   function planSteps(t) {
-    const it = item(t.id), N = phrasesOf(it).length, p = prog(t.id) || {};
-    const R = (a, b, cue, kind, purpose) => ({ range: [a, b], cue, kind, purpose, tries: 0 });
+    const it = item(t.id), N = linesOf(it).length, p = prog(t.id) || {};
+    const R = (a, b, level, purpose) => stepOf([a, b], level, purpose);
     if (t.kind === "review") {
-      const steps = [];
-      if (p.refresh) steps.push(R(0, N - 1, 2, "recall", "warmup"));
-      steps.push(R(0, N - 1, 3, "recall", "review"));
+      // Until a passage is memorized, reviews ask for first letters. The review that could make it
+      // memorized, and every review after that, asks for the whole thing written out.
+      const steps = [], test = p.stage === "memorized" || (p.good || 0) >= 2;
+      if (p.refresh) steps.push(R(0, N - 1, "order", "warmup"));
+      steps.push(R(0, N - 1, test ? "type" : "letters", test && p.stage !== "memorized" ? "test" : "review"));
       return steps;
     }
     const steps = [];
     const start = Math.min(p.learned || 0, N), end = Math.min(N, start + (t.one ? 1 : set().newPhrases));
-    if (start > 0 && start < N) steps.push(R(Math.max(0, start - 4), start - 1, 2, "recall", "warmup"));
+    if (start > 0 && start < N) steps.push(R(Math.max(0, start - 4), start - 1, "letters", "warmup"));
     for (let k = start; k < end; k++) {
-      steps.push(R(k, k, 0, "meet", "new"), R(k, k, 1, "recall", "new"), R(k, k, 2, "recall", "new"), R(k, k, 3, "recall", "new"));
-      if (k > 0) steps.push(R(k - 1, k, 3, "recall", "link"));
+      ["read", "gaps", "order", "letters"].forEach(level => steps.push(R(k, k, level, "new")));
+      if (k > 0) steps.push(R(k - 1, k, "letters", "link"));
     }
     if (end === N) {
-      if (N === 1 && steps.length) steps[steps.length - 1].purpose = "final";
-      else {
-        if (N > 2 && N <= 12 && start === 0) steps.push(R(0, N - 1, 2, "recall", "whole"));
-        steps.push(R(0, N - 1, 3, "recall", "final"));
-      }
+      if (N > 2 && N <= 12 && start === 0) steps.push(R(0, N - 1, "letters", "whole"));
+      steps.push(R(0, N - 1, "type", "final"));
     }
     return steps;
   }
@@ -839,11 +860,11 @@
     if (!tasks.length) return;
     tasks.forEach(t => { if (t.kind === "learn") ensureProg(t.id); });
     save();
-    S = { tasks, ti: -1, plans: tasks.map(planSteps), done: [], doneSteps: 0, flow: false, grade: null, finished: false };
+    S = { tasks, ti: -1, plans: tasks.map(planSteps), done: [], doneSteps: 0, grade: null, finished: false };
     nextTask();
     go("#practice");
   }
-  function endSession() { stopListening(); stopSpeaking(); S = null; if (waitingState) { const w = waitingState; waitingState = null; replaceState(w); } }
+  function endSession() { stopSpeaking(); S = null; if (waitingState) { const w = waitingState; waitingState = null; replaceState(w); } }
   function totalSteps() { return S.plans.reduce((n, p) => n + p.length, 0); }
   function nextTask() {
     S.ti++;
@@ -856,22 +877,22 @@
   function cur() { return S.steps[S.si]; }
   function curItem() { return item(S.tasks[S.ti].id); }
   function beginStep() {
-    const st = cur(), ph = phrasesOf(curItem());
+    const st = cur(), ph = linesOf(curItem());
     S.lines = [];
     for (let k = st.range[0]; k <= st.range[1]; k++) S.lines.push(newLine(ph[k], k));
     S.li = 0; S.hintLevel = 0;
     prepLine();
   }
   function newLine(tokens, k) {
-    return { k, tokens, status: tokens.map(() => "todo"), errors: tokens.map(() => 0), pos: 0, revealed: false, done: false, heard: "", checked: false };
+    return { k, tokens, status: tokens.map(() => "todo"), errors: tokens.map(() => 0), pos: 0, dpos: 0, revealed: false, done: false };
   }
   function line() { return S.lines[S.li]; }
-  // In tap and first-letter modes, words the cue already shows count as given; you only supply the hidden ones.
+  // In tap and first-letter steps, words the cue already shows count as given; you only supply the hidden ones.
   function prepLine() {
-    const L = line(), st = cur(), m = set().method;
-    if (st.kind === "meet" || (m !== "tiles" && m !== "letters")) return;
+    const L = line(), st = cur();
+    if (st.how !== "tiles" && st.how !== "letters") return;
     L.given = L.tokens.map((t, i) => st.cue === 1 && !W.hiddenAt(1, i, S.si));
-    if (m === "tiles") L.tiles = shuffle(L.tokens.map((t, i) => ({ t: t.t, k: t.k, i, used: false })).filter(x => !L.given[x.i]));
+    if (st.how === "tiles") L.tiles = shuffle(L.tokens.map((t, i) => ({ t: t.t, k: t.k, i, used: false })).filter(x => !L.given[x.i]));
     skipGiven(L);
   }
   function skipGiven(L) {
@@ -883,17 +904,25 @@
     return a;
   }
   const PURPOSE = {
-    meet: ["New line", "Read it out loud."], warmup: ["Warm up", "Start with what you know. First letters will help."],
-    new1: ["New line", "Some words are hidden."], new2: ["New line", "Only first letters now."],
-    new3: ["New line", "Now from memory."], link: ["Join them", "This line and the one before it."],
-    whole: ["All together", "The whole thing, with first letters."], final: ["All together", "The whole thing, from memory."],
-    review: ["Review", "From memory, one line at a time."],
+    new: "", warmup: "Warm up with what you know.", link: "Now this line and the one before it.", whole: "The whole thing.",
+    final: "The whole thing, from memory. This shows it's really in there.", review: "The whole thing, from memory.",
+    test: "The whole thing, from memory. Every word today and it's memorized.",
   };
-  const HOW = { say: "Say it, then check.", speak: "Tap Speak and say it.", tiles: "Tap the words in order.", letters: "Type the first letter of each word.", type: "Type it." };
   function purposeOf(st) {
-    if (st.kind === "meet") return PURPOSE.meet;
-    const p = st.purpose === "new" ? PURPOSE["new" + st.cue] : PURPOSE[st.purpose] || PURPOSE.review;
-    return [p[0], p[1] + " " + (HOW[set().method] || HOW.say)];
+    const refFirst = st.purpose === "new" && st.range[0] === 0 && linesOf(curItem())[0][0].ref;
+    return ((refFirst ? "First, where it's found. " : PURPOSE[st.purpose] ? PURPOSE[st.purpose] + " " : "") + LEVEL[st.level].tell).trim();
+  }
+  // The reference is part of what's memorized, so when the title is the reference, practice shows another:
+  // while learning, just "New verse"; in a review, the opening words, so you know which one to recall.
+  function promptTitle(it, learning) {
+    if (!refTokens(it) || (it.title !== it.ref && !Bible.parseRef(it.title))) return it.title;
+    if (learning) return it.kind === "prayer" ? "New prayer" : "New verse";
+    return "“" + phrasesOf(it)[0].slice(0, 2).map(t => t.t).join(" ").replace(/[^A-Za-z0-9’']+$/, "") + "…”";
+  }
+  function pathHTML(st) {
+    const at = PATH.indexOf(st.level);
+    return '<ol class="path" aria-label="Step ' + (at + 1) + " of " + PATH.length + ": " + esc(LEVEL[st.level].name) + '">' +
+      PATH.map((l, i) => '<li class="' + (i < at ? "past" : i === at ? "now" : "") + '" aria-hidden="true">' + LEVEL[l].short + "</li>").join("") + "</ol>";
   }
 
   function practice() {
@@ -901,73 +930,70 @@
     if (S.finished) return summaryHTML();
     if (S.grade) return gradeHTML();
     const st = cur(), it = curItem();
-    const [eyebrow, howto] = purposeOf(st);
     const pct = Math.round(100 * S.doneSteps / Math.max(1, totalSteps()));
-    const ml = (methods().find(m => m[0] === set().method) || methods()[0])[1];
+    const where = refTokens(it) ? trCite(it).replace(/^ · /, "") : esc(it.ref) + trCite(it);
     return '<section class="practice">' +
       '<div class="p-top"><button class="icon-btn" data-act="exit" aria-label="Stop for now">' + ICON.close + "</button>" +
       '<div class="bar" role="progressbar" aria-label="Session progress" aria-valuemin="0" aria-valuemax="100" aria-valuenow="' + pct + '"><span style="width:' + pct + '%"></span></div>' +
-      (st.kind === "meet" ? '<span class="p-top-pad"></span>' : '<button class="chip" data-act="method-menu" aria-haspopup="true">' + esc(ml) + "</button>") + "</div>" +
-      '<div class="p-head"><p class="eyebrow">' + esc(eyebrow) + (S.tasks.length > 1 ? " · " + (S.ti + 1) + " of " + S.tasks.length : "") + '</p><h1 class="h2">' + esc(it.title) + '</h1><p class="ref">' + esc(it.ref) + trCite(it) + '</p><p class="howto">' + esc(howto) + "</p></div>" +
+      '<span class="p-top-pad"></span></div>' +
+      '<div class="p-head">' + pathHTML(st) + '<p class="eyebrow">' + esc(LEVEL[st.level].name) + (S.tasks.length > 1 ? " · " + (S.ti + 1) + " of " + S.tasks.length : "") +
+      '</p><h1 class="h2">' + esc(promptTitle(it, S.tasks[S.ti].kind === "learn")) + "</h1>" + (where ? '<p class="ref">' + where + "</p>" : "") + '<p class="howto">' + esc(purposeOf(st)) + "</p></div>" +
       '<div class="p-lines reading">' + S.lines.map((L, i) => lineHTML(L, i)).join("") + "</div>" +
       '<div class="p-controls">' + controlsHTML() + "</div>" +
-      '<div id="method-menu" class="menu" hidden role="menu">' + methods().map(([v, l]) => '<button role="menuitemradio" aria-checked="' + (set().method === v) + '" data-act="method" data-v="' + v + '">' + l + "</button>").join("") + "</div>" +
       "</section>";
   }
   function lineHTML(L, i) {
     const st = cur(), active = i === S.li, cue = st.kind === "meet" ? 0 : Math.max(0, st.cue - (active ? S.hintLevel : 0));
-    const cls = "pline" + (active ? " active" : "") + (L.done ? " done" : "") + (i > S.li ? " todo" : "");
+    const isRef = !!L.tokens[0].ref;
+    const cls = "pline" + (isRef ? " pline--ref" : "") + (active ? " active" : "") + (L.done ? " done" : "") + (i > S.li ? " todo" : "");
     let words = "";
     L.tokens.forEach((t, wi) => {
-      const s = L.status[wi];
-      const tap = active && L.revealed && set().method === "say" && !L.done;
+      const s = L.status[wi], gap = t.glue ? "" : " ";
       if (s === "ok" || s === "close" || s === "missed" || s === "wrong" || (L.revealed && s === "todo")) {
         const c = s === "todo" ? "w w--shown" : "w w--" + s;
-        const label = s === "missed" ? " (missed)" : s === "wrong" ? " (you said " + L.saidAt[wi] + ")" : s === "close" ? " (close)" : "";
-        words += tap ? '<button class="' + c + (L.marked && L.marked[wi] ? " w--marked" : "") + '" data-act="mark" data-w="' + wi + '" aria-pressed="' + !!(L.marked && L.marked[wi]) + '">' + esc(t.t) + "</button> "
-          : '<span class="' + c + '"' + (label ? ' aria-label="' + esc(t.t + label) + '"' : "") + ">" + esc(t.t) + "</span> ";
+        const label = s === "missed" ? " (missed)" : s === "wrong" ? " (you wrote " + L.saidAt[wi] + ")" : s === "close" ? " (close)" : "";
+        words += '<span class="' + c + '"' + (label ? ' aria-label="' + esc(t.t + label) + '"' : "") + ">" + esc(t.t) + "</span>" + gap;
+      } else if (active && wi === L.pos && L.dpos) { // part of a number typed so far
+        words += '<span class="w">' + esc(t.t.replace(/\D/g, "").slice(0, L.dpos)) + "</span>" + gap;
       } else {
-        words += cueHTML(t, wi, i > S.li && st.cue >= 3 ? 3 : cue) + " ";
+        words += cueHTML(t, wi, i > S.li && st.cue >= 3 ? 3 : cue) + gap;
       }
     });
     if (st.cue >= 3 && !active && i > S.li) words = '<span class="slot" aria-hidden="true"></span>';
-    if (active && cue >= 3 && L.status.every(s => s === "todo") && !L.revealed) words = '<span class="slot slot--active">Line ' + (L.k + 1) + "</span>";
+    if (active && cue >= 3 && st.how !== "tiles" && L.status.every(s => s === "todo") && !L.revealed && !L.dpos) {
+      words = '<span class="slot slot--active">' + (isRef ? "Where it's found" : "Line " + (L.k + (linesOf(curItem())[0][0].ref ? 0 : 1))) + "</span>";
+    }
     return '<p class="' + cls + '" data-line="' + i + '">' + words + "</p>";
   }
   function cueHTML(t, wi, cue) {
+    const n = /^\d/.test(t.t) ? t.t.replace(/\D/g, "").length : t.k.length; // "16", not "sixteen"
+    const blank = '<span class="w w--blank" style="--n:' + Math.max(2, n) + '" aria-label="blank"></span>' + esc(W.trailing(t.t));
     if (cue <= 0) return '<span class="w">' + esc(t.t) + "</span>";
     if (cue === 1 && !W.hiddenAt(1, wi, S.si)) return '<span class="w">' + esc(t.t) + "</span>";
-    if (cue === 1) return '<span class="w w--blank" style="--n:' + Math.max(2, t.k.length) + '" aria-label="blank"></span>' + esc(W.trailing(t.t));
+    if (cue === 1) return blank;
     if (cue === 2) return '<span class="w w--fl">' + esc(W.leading(t.t) + W.firstLetter(t.t)) + "</span>" + esc(W.trailing(t.t));
+    if (cur().how === "tiles") return blank; // putting words in order: each word's space shows
     return '<span class="w w--gap" aria-hidden="true"></span>';
   }
+  const bare = t => t.slice(W.leading(t).length, t.length - W.trailing(t).length) || t;
   function controlsHTML() {
-    const st = cur(), L = line(), m = set().method;
+    const st = cur(), L = line(), m = st.how;
     if (st.kind === "meet") {
-      return '<div class="btns btns--center">' + hearBtn("Listen") + '<button class="btn btn--primary btn--big" data-act="said">I said it</button></div>';
+      return '<div class="btns btns--center">' + hearBtn("Listen") + '<button class="btn btn--primary btn--big" data-act="said">I read it</button></div>';
     }
     if (L.done && !L.perfect) {
       return '<p class="feedback">' + feedbackText(L) + '</p><div class="btns btns--center">' + hearBtn("Hear it") +
-        (m === "speak" || m === "type" ? '<button class="btn" data-act="override">I had it right</button>' : "") + '<button class="btn btn--primary btn--big" data-act="next-line">Next</button></div>';
+        (m === "type" ? '<button class="btn" data-act="override">I had it right</button>' : "") + '<button class="btn btn--primary btn--big" data-act="next-line">Next</button></div>';
     }
     if (L.done) return '<p class="feedback feedback--good">All there.</p>';
     const hint = '<button class="btn" data-act="hint">Hint</button>';
-    if (m === "say") {
-      if (L.revealed) return '<p class="feedback">Tap any words you missed or changed.</p><div class="btns btns--center">' + hearBtn("Hear it") + '<button class="btn btn--primary btn--big" data-act="say-done">' + (L.marked && L.marked.some(Boolean) ? "Done" : "Got it all") + "</button></div>";
-      return '<p class="fine center">Say it out loud or in your head, then check.</p><div class="btns btns--center">' + hint + '<button class="btn btn--primary btn--big" data-act="check">Check</button></div>';
-    }
-    if (m === "speak") {
-      const on = !!listening;
-      return '<p class="heard" aria-live="polite">' + (L.heard ? esc(L.heard) : on ? "Listening…" : "") + '</p><div class="btns btns--center">' + hint +
-        '<button class="btn btn--primary btn--big btn--mic' + (on ? " on" : "") + '" data-act="mic" aria-pressed="' + on + '">' + ICON.mic + (on ? "Done" : "Speak") + "</button></div>";
-    }
     if (m === "tiles") {
-      return '<div class="tiles">' + L.tiles.map((x, ti) => '<button class="tile' + (x.used ? " used" : "") + '" data-act="tile" data-t="' + ti + '"' + (x.used ? " disabled" : "") + ">" + esc(x.t.replace(/[^A-Za-z0-9’'-]/g, "")) + "</button>").join("") + '</div><div class="btns btns--center">' + hint + "</div>";
+      return '<div class="tiles">' + L.tiles.map((x, ti) => '<button class="tile' + (x.used ? " used" : "") + '" data-act="tile" data-t="' + ti + '"' + (x.used ? " disabled" : "") + ">" + esc(bare(x.t)) + "</button>").join("") + '</div><div class="btns btns--center">' + hint + "</div>";
     }
     if (m === "letters") {
-      return '<label class="letters"><span>Type the first letter of each word</span><input id="letters" type="text" inputmode="text" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" enterkeyhint="next"></label><div class="btns btns--center">' + hint + "</div>";
+      return '<label class="letters"><span>' + (L.tokens[0].ref ? "Type the first letter of the book, then the numbers" : "Type the first letter of each word") + '</span><input id="letters" type="text" inputmode="text" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" enterkeyhint="next"></label><div class="btns btns--center">' + hint + "</div>";
     }
-    return '<label class="field"><span class="sr-only">Type the line</span><textarea id="typed" rows="3" autocomplete="off" autocorrect="off" autocapitalize="sentences" spellcheck="false" placeholder="Type the line"></textarea></label><div class="btns btns--center">' + hint + '<button class="btn btn--primary btn--big" data-act="type-check">Check</button></div>';
+    return '<label class="field"><span class="sr-only">Type the line</span><textarea id="typed" rows="3" autocomplete="off" autocorrect="off" autocapitalize="sentences" spellcheck="false" placeholder="' + (L.tokens[0].ref ? "Book chapter:verse" : "Type the line") + '"></textarea></label><div class="btns btns--center">' + hint + '<button class="btn btn--primary btn--big" data-act="type-check">Check</button></div>';
   }
   function feedbackText(L) {
     const missed = L.tokens.filter((t, i) => L.status[i] === "missed" || L.status[i] === "wrong").length;
@@ -986,7 +1012,6 @@
     const li = $("#letters"); if (li) li.focus({ preventScroll: true });
     const ty = $("#typed"); if (ty) ty.focus({ preventScroll: true });
     if (cur().kind === "meet" && set().autoRead && !S.readThis && canHear(curItem())) { S.readThis = true; hearLine(); }
-    if (set().method === "speak" && S.flow && !listening && !line().done && cur().kind !== "meet") startListening();
   }
 
   // finishing lines and steps
@@ -994,7 +1019,6 @@
     const L = line();
     L.done = true; L.perfect = perfect; L.revealed = true;
     L.tokens.forEach((t, i) => { if (L.status[i] === "todo") L.status[i] = "missed"; });
-    stopListening();
     const n = L.tokens.length, ok = L.status.filter(s => s === "ok" || s === "close").length;
     announce(perfect ? "All there." : (n - ok) + " of " + n + " words to look at.");
     rerender();
@@ -1018,20 +1042,20 @@
     const pass = acc >= 0.9;
     if (t.kind === "learn") {
       if (!pass && st.kind !== "meet" && st.tries < 2) {
-        const back = Math.max(0, st.cue - 1);
-        const help = { range: st.range, cue: back, kind: back === 0 ? "meet" : "recall", purpose: st.purpose === "new" ? "new" : st.purpose, tries: 9 };
+        const back = PATH[Math.max(0, PATH.indexOf(st.level) - 1)]; // one step easier, then try again
+        const help = Object.assign(stepOf(st.range, back, st.purpose), { tries: 9 });
         S.steps.splice(S.si + 1, 0, help, Object.assign({}, st, { tries: st.tries + 1 }));
         toast("Let's look at it again with a little more help.");
       }
-      if (pass && st.cue === 3 && st.range[0] === st.range[1]) p.learned = Math.max(p.learned || 0, st.range[1] + 1);
+      if (pass && (st.level === "letters" || st.level === "type") && st.range[0] === st.range[1]) p.learned = Math.max(p.learned || 0, st.range[1] + 1);
       if (st.purpose === "final" && pass && p.stage === "learning") {
-        p.learned = phrasesOf(curItem()).length;
+        p.learned = linesOf(curItem()).length;
         M.review(p, Math.max(2, M.grade(acc, S.hints)), set().retention);
         S.done.push({ id: t.id, kind: "learned" });
       }
       save();
       if (st.purpose === "final" && !pass && st.tries >= 2) S.done.push({ id: t.id, kind: "almost" });
-    } else if (st.purpose === "review") {
+    } else if (st.purpose === "review" || st.purpose === "test") {
       const g = M.grade(acc, S.hints);
       S.grade = { id: t.id, g, acc, words: S.lines.reduce((n, L) => n + L.tokens.length, 0), missed: [] };
       S.lines.forEach(L => L.tokens.forEach((tok, i) => { if (L.status[i] !== "ok" && L.status[i] !== "close") S.grade.missed.push(tok.t.replace(/[^A-Za-z0-9’'-]/g, "")); }));
@@ -1080,7 +1104,7 @@
       const p = prog(d.id);
       const what = d.kind === "learned" ? "Learned. First review " + rel(p.due) + "." :
         d.kind === "almost" ? "Almost there. We'll finish it next time." :
-        d.kind === "progress" ? "Learned " + Math.min(p.learned || 0, phrasesOf(it).length) + " of " + phrasesOf(it).length + " lines so far." :
+        d.kind === "progress" ? "Learned " + Math.min(p.learned || 0, linesOf(it).length) + " of " + linesOf(it).length + " lines so far." :
         d.memorizedNow ? "Memorized." : "Next practice " + rel(p.due) + ".";
       return '<li class="row row--static"><span class="row-main"><span class="row-title">' + esc(it.title) + '</span><span class="row-sub">' + esc(what) + "</span></span></li>";
     }).join("");
@@ -1100,52 +1124,16 @@
       els.forEach((e, i) => e.classList.toggle("w--now", i === wi));
     }, () => els.forEach(e => e.classList.remove("w--now")));
   }
-  function markFromAlign(L, answerText, partial) {
-    const r = W.align(L.tokens.map(t => t.k), W.keysOf(answerText), { forgiving: set().forgiving, partial });
+  function markFromAlign(L, answerText) {
+    const r = W.align(L.tokens.map(t => t.k), W.keysOf(answerText), { forgiving: set().forgiving });
     L.status = r.status.map(s => s === "pending" ? "todo" : s);
     L.saidAt = r.said;
     return r;
   }
-  let listening = null, heardBase = "";
-  function startListening() {
-    if (!SR) { toast("Speaking isn't available in this browser."); return; }
-    const L = line();
-    stopSpeaking();
-    let rec;
-    try { rec = new SR(); } catch (e) { toast("Speaking isn't available here."); return; }
-    rec.lang = "en-US"; rec.interimResults = true; rec.continuous = true; rec.maxAlternatives = 1;
-    heardBase = L.heard ? L.heard + " " : "";
-    rec.onresult = e => {
-      let s = "";
-      for (let i = 0; i < e.results.length; i++) s += e.results[i][0].transcript + " ";
-      L.heard = (heardBase + s).trim();
-      const r = markFromAlign(L, L.heard, true);
-      const allIn = r.reached >= L.tokens.length;
-      if (allIn && L.status.every(x => x === "ok" || x === "close")) { finishLine(true); return; }
-      rerenderLineOnly();
-    };
-    rec.onerror = e => {
-      if (e.error === "not-allowed" || e.error === "service-not-allowed") {
-        toast("The microphone is off for this app. Switched to Say it, then check.");
-        set().method = "say"; save(); S.flow = false;
-      }
-    };
-    rec.onend = () => { if (listening === rec) { listening = null; if (S && !line().done) rerender(); } };
-    try { rec.start(); listening = rec; S.flow = true; } catch (e) { listening = null; }
-    rerender();
-  }
-  function stopListening() { if (listening) { const r = listening; listening = null; try { r.stop(); } catch (e) { /* already stopped */ } } }
   function rerenderLineOnly() {
     const el = $(".pline.active");
     if (!el) return rerender();
     el.outerHTML = lineHTML(line(), S.li);
-    const h = $(".heard"); if (h) h.textContent = line().heard || "Listening…";
-  }
-  function finishSpoken() {
-    const L = line();
-    stopListening();
-    markFromAlign(L, L.heard || "", false);
-    finishLine(L.status.every(s => s === "ok" || s === "close") && L.tokens.length > 0 && !!L.heard);
   }
   function tapTile(ti) {
     const L = line(), x = L.tiles[ti];
@@ -1167,17 +1155,21 @@
     else rerender();
   }
   function placeMissed(L) { // reveal the next word as missed (after two wrong tries, or a hint)
-    L.status[L.pos] = "missed";
+    L.status[L.pos] = "missed"; L.dpos = 0;
     if (L.tiles) { const tile = L.tiles.find(x => !x.used && x.k === L.tokens[L.pos].k); if (tile) tile.used = true; }
     L.pos++;
   }
   function typedLetter(ch) {
     const L = line(); if (L.done) return;
     const want = L.tokens[L.pos];
-    const c = ch.toLowerCase();
-    const raw = W.firstLetter(want.t).toLowerCase();
-    if (c === raw || c === want.k[0]) {
-      L.status[L.pos] = L.errors[L.pos] ? "close" : "ok"; L.pos++;
+    const c = ch.toLowerCase(), num = /^\d/.test(W.firstLetter(want.t)) ? want.t.replace(/\D/g, "") : "";
+    let right;
+    if (num) { // a number (a chapter or verse) is typed in full
+      right = c === num[L.dpos];
+      if (right && ++L.dpos < num.length) { rerenderLineOnly(); return; }
+    } else right = c === W.firstLetter(want.t).toLowerCase() || c === want.k[0];
+    if (right) {
+      L.dpos = 0; L.status[L.pos] = L.errors[L.pos] ? "close" : "ok"; L.pos++;
     } else {
       L.errors[L.pos]++;
       if (L.errors[L.pos] >= 2) placeMissed(L);
@@ -1200,7 +1192,7 @@
     return '<section class="practice"><div class="p-top"><a class="icon-btn" href="#item/' + encodeURIComponent(id) + '" aria-label="Close">' + ICON.close + '</a><span></span><span class="p-top-pad"></span></div>' +
       '<div class="p-head"><p class="eyebrow">Say it to someone</p><h1 class="h2">' + esc(it.title) + '</h1><p class="ref">' + esc(it.ref) + "</p>" +
       '<p class="howto">Hand your phone to a friend. As you say it, they follow along and tap any word you miss or change.</p></div>' +
-      '<div class="p-lines reading">' + phrasesOf(it).map(p => '<p class="pline">' + p.map(t => { const i = n++; return '<button class="w w--shown' + (listenerMarks[i] ? " w--marked" : "") + '" data-act="lmark" data-w="' + i + '" aria-pressed="' + !!listenerMarks[i] + '">' + esc(t.t) + "</button>"; }).join(" ") + "</p>").join("") + "</div>" +
+      '<div class="p-lines reading">' + linesOf(it).map(p => '<p class="pline' + (p[0].ref ? " pline--ref" : "") + '">' + p.map(t => { const i = n++; return '<button class="w w--shown' + (listenerMarks[i] ? " w--marked" : "") + '" data-act="lmark" data-w="' + i + '" aria-pressed="' + !!listenerMarks[i] + '">' + esc(t.t) + "</button>" + (t.glue ? "" : " "); }).join("") + "</p>").join("") + "</div>" +
       '<div class="btns btns--center"><button class="btn btn--primary btn--big" data-act="listener-done" data-id="' + esc(id) + '">Finished</button></div></section>';
   }
 
@@ -1243,29 +1235,23 @@
     learn: el => startSession([{ kind: "learn", id: el.dataset.id }]),
     review: el => startSession([{ kind: "review", id: el.dataset.id }]),
     exit: () => { endSession(); go("#today"); },
-    "method-menu": () => { const m = $("#method-menu"); m.hidden = !m.hidden; },
-    method: el => { set().method = el.dataset.v; save(); stopListening(); S.flow = false; S.lines[S.li] = newLine(line().tokens, line().k); prepLine(); rerender(); },
     hear: () => hearLine(),
     said: () => { line().status = line().status.map(() => "ok"); nextLine(); },
     hint: () => {
       const L = line(); S.hints++;
-      if (set().method === "tiles" || set().method === "letters") { placeMissed(L); skipGiven(L); if (L.pos >= L.tokens.length) finishLine(false); else rerender(); return; }
+      if (cur().how === "tiles" || cur().how === "letters") { placeMissed(L); skipGiven(L); if (L.pos >= L.tokens.length) finishLine(false); else rerender(); return; }
       if (cur().cue - S.hintLevel > 1) S.hintLevel++;
       else { S.hintLevel = cur().cue; }
       rerender();
     },
-    check: () => { const L = line(); L.revealed = true; L.marked = L.tokens.map(() => false); rerender(); },
-    mark: el => { const L = line(), i = +el.dataset.w; L.marked[i] = !L.marked[i]; rerender(); },
-    "say-done": () => { const L = line(); L.status = L.tokens.map((t, i) => L.marked[i] ? "missed" : "ok"); finishLine(!L.marked.some(Boolean)); },
-    mic: () => { if (listening) finishSpoken(); else startListening(); },
     tile: el => tapTile(+el.dataset.t),
-    "type-check": () => { const L = line(), v = $("#typed").value; if (!v.trim()) return; markFromAlign(L, v, false); finishLine(L.status.every(s => s === "ok")); },
+    "type-check": () => { const L = line(), v = $("#typed").value; if (!v.trim()) return; markFromAlign(L, v); finishLine(L.status.every(s => s === "ok")); },
     override: () => { const L = line(); L.status = L.status.map(() => "ok"); L.perfect = true; nextLine(); },
     "next-line": () => nextLine(),
     grade: el => applyGrade(+el.dataset.g),
     lmark: el => { const i = +el.dataset.w; listenerMarks[i] = !listenerMarks[i]; el.classList.toggle("w--marked", listenerMarks[i]); el.setAttribute("aria-pressed", listenerMarks[i]); },
     "listener-done": el => {
-      const id = el.dataset.id, it = item(id), n = wordCount(it), missed = Object.values(listenerMarks).filter(Boolean).length;
+      const id = el.dataset.id, it = item(id), n = linesOf(it).reduce((c, l) => c + l.length, 0), missed = Object.values(listenerMarks).filter(Boolean).length;
       const p = prog(id); const g = M.grade((n - missed) / n, 0);
       M.review(p, g, set().retention); logDay("r"); save(); listenerMarks = {};
       toast(missed ? missed + " word" + (missed > 1 ? "s" : "") + " to look at. Next practice " + rel(p.due) + "." : "Every word. Next practice " + rel(p.due) + ".");
@@ -1415,8 +1401,6 @@
   };
   document.addEventListener("click", e => {
     const el = e.target.closest("[data-act]");
-    const menu = $("#method-menu");
-    if (menu && !menu.hidden && (!el || (el.dataset.act !== "method-menu" && el.dataset.act !== "method"))) menu.hidden = true;
     if (!el) return;
     const fn = ACTIONS[el.dataset.act];
     if (fn) { e.preventDefault(); fn(el); }
@@ -1462,7 +1446,7 @@
   });
   window.addEventListener("hashchange", route);
   window.addEventListener("online", refreshLicensed);
-  document.addEventListener("visibilitychange", () => { if (document.hidden) { stopListening(); stopSpeaking(); } else refreshLicensed(); });
+  document.addEventListener("visibilitychange", () => { if (document.hidden) stopSpeaking(); else refreshLicensed(); });
 
   const VIEWS = { today, library, item: itemView, add, pick: pickView, paste: pasteView, progress, settings, welcome, practice, listen, copyright };
   const VERSION = document.documentElement.dataset.version || "dev";

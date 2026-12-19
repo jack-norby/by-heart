@@ -167,7 +167,8 @@
   }
 
   function keysOf(text) {
-    return String(text).replace(/—/g, " ").split(/\s+/).map(key).filter(Boolean);
+    // "3:16" or "1-6" in a typed reference is two numbers
+    return String(text).replace(/—/g, " ").replace(/(\d)\s*[:.–-]\s*(?=\d)/g, "$1 ").split(/\s+/).map(key).filter(Boolean);
   }
 
   window.Words = { key, lines, phrases, align, alike, keysOf, trailing, leading, firstLetter, hiddenAt };
