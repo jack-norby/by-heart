@@ -302,8 +302,9 @@
       next = '<div class="card card--next"><p class="next-what">You\'ve done today\'s reviews. Rest is part of remembering.</p>' +
         '<a class="btn" href="#library">Learn something new</a></div>';
     } else {
-      const any = allItems().some(it => prog(it.id));
-      next = '<div class="card card--next"><p class="next-what">' + (any ? "Nothing is due today." : "Pick something to learn first.") + '</p>' +
+      const any = allItems().some(it => prog(it.id)), saved = state.custom.filter(c => !prog(c.id) && c.text);
+      next = !any && saved.length ? '<div class="card card--next"><p class="next-what">Ready when you are.</p><button class="btn btn--primary btn--big" data-act="learn" data-id="' + esc(saved[saved.length - 1].id) + '">Start learning ' + esc(saved[saved.length - 1].title) + "</button></div>" :
+        '<div class="card card--next"><p class="next-what">' + (any ? "Nothing is due today." : "Pick something to learn first.") + '</p>' +
         '<a class="btn btn--primary btn--big" href="' + (any ? "#library" : "#pick") + '">' + (any ? "Learn something new" : "Choose a verse") + "</a>" +
         (allItems().some(it => { const p = prog(it.id); return p && p.stage !== "learning"; }) ? '<button class="btn btn--quiet" data-act="practice-anyway">Practice anyway</button>' : "") + "</div>";
     }
@@ -321,12 +322,15 @@
     const inProgress = allItems().filter(it => prog(it.id)).sort((a, b) => (prog(a.id).due || "0").localeCompare(prog(b.id).due || "0"));
     const counts = { learning: 0, practicing: 0, memorized: 0 };
     inProgress.forEach(it => { counts[prog(it.id).stage]++; });
+    // Verses and prayers you've added but not started stay on Today (marked New) so they aren't forgotten.
+    const saved = state.custom.filter(c => !prog(c.id)).reverse();
     const stats = set().calm || !inProgress.length ? "" :
-      '<div class="stats"><span><b>' + counts.memorized + '</b> memorized</span><span><b>' + counts.practicing + '</b> practicing</span><span><b>' + counts.learning + "</b> learning</span></div>";
+      '<div class="stats"><span><b>' + counts.memorized + '</b> memorized</span><span><b>' + counts.practicing + '</b> practicing</span><span><b>' + counts.learning + "</b> learning</span>" +
+      (saved.length ? "<span><b>" + saved.length + "</b> new</span>" : "") + "</div>";
     // Memorized ones fold away under their own heading (they still come back for reviews when due).
     const isDone = it => prog(it.id).stage === "memorized" && !prog(it.id).refresh;
     const active = inProgress.filter(it => !isDone(it)), done = inProgress.filter(isDone);
-    const list = (active.length ? '<h2 class="h2">Practicing</h2><ul class="rows">' + active.slice(0, 8).map(rowHTML).join("") + "</ul>" +
+    const list = (active.length || saved.length ? '<h2 class="h2">Working on</h2><ul class="rows">' + active.slice(0, 8).concat(saved).map(rowHTML).join("") + "</ul>" +
       (active.length > 8 ? '<a class="more" href="#progress">See all</a>' : "") : "") +
       (done.length ? '<details class="archive"' + (archiveOpen ? " open" : "") + '><summary class="h2">Memorized <span class="count">' + done.length + "</span></summary>" +
         '<ul class="rows">' + done.map(rowHTML).join("") + "</ul></details>" : "");
@@ -887,7 +891,7 @@
     nextTask();
     go("#practice");
   }
-  function endSession() { stopSpeaking(); S = null; if (waitingState) { const w = waitingState; waitingState = null; replaceState(w); } }
+  function endSession() { stopSpeaking(); S = null; if (newer) setTimeout(() => location.reload(), 50); if (waitingState) { const w = waitingState; waitingState = null; replaceState(w); } }
   function totalSteps() { return S.plans.reduce((n, p) => n + p.length, 0); }
   function nextTask() {
     S.ti++;
@@ -1567,8 +1571,20 @@
   // offline support; skipped on localhost so edits show up while previewing (add ?sw to test it)
   const local = /^(localhost|127\.0\.0\.1)$/.test(location.hostname) && !/[?&]sw\b/.test(location.search);
   if ("serviceWorker" in navigator && location.protocol !== "file:" && !local) {
-    window.addEventListener("load", () => navigator.serviceWorker.register("sw.js").catch(() => {}));
+    window.addEventListener("load", () => navigator.serviceWorker.register("sw.js", { updateViaCache: "none" }).catch(() => {}));
   }
+  // A Home Screen app can stay open in the background for days, so look for a new release on start and
+  // whenever it comes back to the front, and reload into it (never in the middle of practice).
+  let newer = false;
+  function checkForUpdate() {
+    if (local || !navigator.onLine || VERSION === "dev") return;
+    fetch("index.html?check=" + Date.now(), { cache: "no-store" }).then(r => r.text()).then(html => {
+      const m = html.match(/data-version="(\d{12})"/);
+      if (m && m[1] > VERSION) { newer = true; if (!S) location.reload(); }
+    }).catch(() => {});
+  }
+  setTimeout(checkForUpdate, 3000);
+  document.addEventListener("visibilitychange", () => { if (!document.hidden) checkForUpdate(); });
   // account.js uses replace and signedOut; the rest is for debugging in the console
   window.ByHeart = { state: () => state, session: () => S, save, writeLocal, replace: replaceState, signedOut, accountChanged, Words: W, Memory: M };
 })();
